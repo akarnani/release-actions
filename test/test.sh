@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # CI runners have no git identity; tags and release commits need one.
-export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com GIT_AUTHOR_NAME=t
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 fail=0
@@ -17,7 +17,7 @@ status() { HEAD_REF=${HEAD_REF:-HEAD} GITHUB_OUTPUT=/dev/stdout "$ROOT/scripts/r
 commit() { # author-email subject [body] [file]
   local file=${4:-src.txt}
   mkdir -p "$(dirname "$file")"; echo "$RANDOM" >> "$file"; git add -A
-  git -c user.name=t -c user.email="$1" commit -qm "$2" ${3:+-m "$3"}
+  GIT_AUTHOR_EMAIL="$1" git commit -qm "$2" ${3:+-m "$3"}
 }
 
 git init -q -b main "$WORK/origin.git" --bare
