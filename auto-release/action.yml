@@ -1,0 +1,137 @@
+name: Auto-release dependency updates
+description: >-
+  Release the next patch version when every commit since the last vX.Y.Z tag
+  is a dependency update, a CI/docs-only change, or a merge. Otherwise open a
+  release-needed issue for the repo owner. Checks out the repo itself.
+
+inputs:
+  token:
+    description: Token for checkout, push, issues and dispatching publish workflows (needs contents, issues, actions write)
+    required: true
+  has-bot-token:
+    description: '"true" if token is a PAT/app token, whose tag push triggers the publish workflows by itself'
+    default: 'false'
+  push-before:
+    description: On push events, github.event.before. A push without dependency updates is skipped.
+    default: ''
+  dry-run:
+    description: '"true" to only report what would happen'
+    default: 'false'
+  branch:
+    description: Branch to release from
+    default: main
+  assignee:
+    description: Who release-needed / release-failed issues are assigned to
+    default: ${{ github.repository_owner }}
+
+outputs:
+  status:
+    description: none | patch-only | needs-manual | skip
+    value: ${{ steps.check.outputs.status }}
+  version:
+    description: The version released (X.Y.Z), empty if nothing was released
+    value: ${{ steps.cut.outcome == 'success' && steps.check.outputs.next_version || '' }}
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        ref: ${{ inputs.branch }}
+        fetch-depth: 0
+        fetch-tags: true
+        token: ${{ inputs.token }}
+
+    - name: Classify commits since last release
+      id: check
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        COMMITS_FILE: ${{ runner.temp }}/commits.md
+        PUSH_BEFORE: ${{ inputs.push-before }}
+      run: ${{ github.action_path }}/../scripts/release-check.sh
+
+    - name: Close stale release-needed issue
+      if: steps.check.outputs.status == 'none' || steps.check.outputs.status == 'patch-only'
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        # Only reachable if a manual release reset the baseline.
+        ${{ github.action_path }}/../scripts/release-issue.sh close release-needed \
+          "Resolved: no unreleased non-dependency changes remain since ${{ steps.check.outputs.last_tag }}."
+
+    - name: Cut patch release
+      id: cut
+      if: steps.check.outputs.status == 'patch-only'
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        HAS_BOT_TOKEN: ${{ inputs.has-bot-token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        BRANCH: ${{ inputs.branch }}
+        VERSION: ${{ steps.check.outputs.next_version }}
+        LAST_TAG: ${{ steps.check.outputs.last_tag }}
+        COMMITS_FILE: ${{ runner.temp }}/commits.md
+        RELEASE_KIND: automated patch release
+      run: ${{ github.action_path }}/../scripts/cut-release.sh
+
+    - name: Close release-failed issue
+      if: steps.cut.outcome == 'success'
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        ${{ github.action_path }}/../scripts/release-issue.sh close release-failed \
+          "Resolved: v${{ steps.check.outputs.next_version }} was released by [this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+
+    - name: Request manual release
+      if: steps.check.outputs.status == 'needs-manual'
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        ASSIGNEE: ${{ inputs.assignee }}
+        LAST_TAG: ${{ steps.check.outputs.last_tag }}
+        COMMITS_FILE: ${{ runner.temp }}/commits.md
+      run: |
+        set -euo pipefail
+        release_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/release.yml"
+        {
+          echo "Dependency updates have merged to \`${{ inputs.branch }}\`, but there are also other changes since **${LAST_TAG:-the last release}**, so they were **not** released automatically."
+          echo
+          echo "To release, run the [Release workflow](${release_url}) (**Run workflow**, pick the bump level). This issue closes itself after the next release."
+          echo
+          echo "### Commits since ${LAST_TAG:-the beginning}"
+          echo
+          cat "$COMMITS_FILE"
+          echo
+          echo "_Last checked by [this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})._"
+        } > "$RUNNER_TEMP/issue.md"
+        cat "$RUNNER_TEMP/issue.md" >> "$GITHUB_STEP_SUMMARY"
+        ${{ github.action_path }}/../scripts/release-issue.sh open release-needed \
+          "Manual release needed: dependency updates waiting since ${LAST_TAG:-last release}" "$RUNNER_TEMP/issue.md"
+
+    - name: Report failure
+      if: failure() && inputs.dry-run != 'true'
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        ASSIGNEE: ${{ inputs.assignee }}
+      run: |
+        set -euo pipefail
+        run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        {
+          echo "The automated release check failed in [run ${GITHUB_RUN_ID}](${run_url}) (triggered by \`${GITHUB_EVENT_NAME}\` on \`${GITHUB_SHA:0:7}\`), so any pending dependency updates were **not** released."
+          echo
+          echo "Check the run log, then release by hand with the [Release workflow](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/release.yml) or re-run this one. This issue closes itself after the next successful release."
+        } > "$RUNNER_TEMP/failed.md"
+        ${{ github.action_path }}/../scripts/release-issue.sh open release-failed "Automated release failed" "$RUNNER_TEMP/failed.md"

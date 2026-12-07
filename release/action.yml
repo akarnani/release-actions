@@ -1,0 +1,104 @@
+name: Release
+description: >-
+  Cut a release by hand: bump patch/minor/major (or use an exact version),
+  set the Helm chart version(s), tag vX.Y.Z and start the publish workflows.
+  Closes open release-needed / release-failed issues. Checks out the repo itself.
+
+inputs:
+  token:
+    description: Token for checkout, push, issues and dispatching publish workflows (needs contents, issues, actions write)
+    required: true
+  has-bot-token:
+    description: '"true" if token is a PAT/app token, whose tag push triggers the publish workflows by itself'
+    default: 'false'
+  bump:
+    description: patch | minor | major
+    default: patch
+  version:
+    description: Exact version X.Y.Z instead (overrides bump)
+    default: ''
+  dry-run:
+    description: '"true" to only show what would be released'
+    default: 'false'
+  branch:
+    description: Branch to release from
+    default: main
+
+outputs:
+  version:
+    description: The version released (X.Y.Z)
+    value: ${{ steps.version.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        ref: ${{ inputs.branch }}
+        fetch-depth: 0
+        fetch-tags: true
+        token: ${{ inputs.token }}
+
+    - name: List commits since last release
+      id: check
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        COMMITS_FILE: ${{ runner.temp }}/commits.md
+      run: ${{ github.action_path }}/../scripts/release-check.sh
+
+    - name: Pick version
+      id: version
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        LAST_TAG: ${{ steps.check.outputs.last_tag }}
+        BUMP: ${{ inputs.bump }}
+        EXPLICIT: ${{ inputs.version }}
+        STATUS: ${{ steps.check.outputs.status }}
+      run: |
+        set -euo pipefail
+        if [ -n "$EXPLICIT" ]; then
+          version=${EXPLICIT#v}
+        elif [ -z "$LAST_TAG" ]; then
+          echo "::error::No vX.Y.Z tag yet; give an exact version."; exit 1
+        else
+          IFS=. read -r major minor patch <<< "${LAST_TAG#v}"
+          case $BUMP in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="${major}.$((minor + 1)).0" ;;
+            *)     version="${major}.${minor}.$((patch + 1))" ;;
+          esac
+        fi
+        if [ "$STATUS" = "none" ]; then
+          echo "::warning::No releasable commits since ${LAST_TAG}; releasing anyway."
+        fi
+        echo "Releasing ${LAST_TAG:-(none)} -> v${version}"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+    - name: Cut release
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        HAS_BOT_TOKEN: ${{ inputs.has-bot-token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        BRANCH: ${{ inputs.branch }}
+        VERSION: ${{ steps.version.outputs.version }}
+        LAST_TAG: ${{ steps.check.outputs.last_tag }}
+        COMMITS_FILE: ${{ runner.temp }}/commits.md
+        RELEASE_KIND: manual ${{ inputs.version != '' && 'release' || format('{0} release', inputs.bump) }}
+      run: ${{ github.action_path }}/../scripts/cut-release.sh
+
+    - name: Close release issues
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        TAG: v${{ steps.version.outputs.version }}
+      run: |
+        msg="Resolved: ${TAG} was released by [this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+        ${{ github.action_path }}/../scripts/release-issue.sh close release-needed "$msg"
+        ${{ github.action_path }}/../scripts/release-issue.sh close release-failed "$msg"

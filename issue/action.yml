@@ -1,0 +1,48 @@
+name: Release issue
+description: >-
+  Open, refresh or close the release-needed / release-failed tracking issue.
+  Use from publish workflows: open release-failed when publishing a tag fails,
+  close it when publishing succeeds.
+
+inputs:
+  token:
+    description: Token with issues write
+    required: true
+  command:
+    description: open | close
+    required: true
+  label:
+    description: release-failed | release-needed
+    default: release-failed
+  title:
+    description: Issue title (open only)
+    default: ''
+  body:
+    description: Issue body for open, or closing comment for close (Markdown)
+    required: true
+  assignee:
+    description: Who the issue is assigned to (open only)
+    default: ${{ github.repository_owner }}
+
+runs:
+  using: composite
+  steps:
+    - name: ${{ inputs.command }} ${{ inputs.label }} issue
+      shell: bash
+      env:
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        ASSIGNEE: ${{ inputs.assignee }}
+        CMD: ${{ inputs.command }}
+        LABEL: ${{ inputs.label }}
+        TITLE: ${{ inputs.title }}
+        BODY: ${{ inputs.body }}
+      run: |
+        set -euo pipefail
+        script=${{ github.action_path }}/../scripts/release-issue.sh
+        if [[ $CMD == open ]]; then
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/release-issue.md"
+          "$script" open "$LABEL" "$TITLE" "$RUNNER_TEMP/release-issue.md"
+        else
+          "$script" close "$LABEL" "$BODY"
+        fi
